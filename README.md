@@ -7667,4 +7667,50 @@ patches:
 
 > 📌 **Purely a matter of preference** — both work, and you can even **mix and match** between the two across different patches in the same `kustomization.yaml`.
 
+### Inline vs Separate-File Patches
+
+For **either** patch method (JSON 6902 or strategic merge), the patch content itself can be written **two ways**:
+
+| Way | What it looks like |
+|---|---|
+| **Inline** | The patch is written directly **inside** `kustomization.yaml`, under `patch: \|-` (the examples above) |
+| **Separate file** | `kustomization.yaml` just points to a **path**, and the actual patch content lives in its own `.yaml` file |
+
+**JSON 6902, as a separate file:**
+```yaml
+# kustomization.yaml
+patches:
+  - path: replica-patch.yaml
+    target:
+      kind: Deployment
+      name: nginx-deployment
+```
+```yaml
+# replica-patch.yaml
+- op: replace
+  path: /spec/replicas
+  value: 5
+```
+- `target` still stays in `kustomization.yaml` (same as the inline version) — only the **patch operations themselves** move out to `replica-patch.yaml`.
+- `replica-patch.yaml` is a **list** of patch operations (you can have more than one `op` entry in the same file).
+
+**Strategic merge, as a separate file:**
+```yaml
+# kustomization.yaml
+patches:
+  - path: replica-patch.yaml
+```
+```yaml
+# replica-patch.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-deployment
+spec:
+  replicas: 5
+```
+- Same as the inline version — no `target:` block, since `metadata.name` inside the file identifies the object — just moved to its own file.
+
+**Why use a separate file**: with only a handful of patches, inline is fine. As the number of patches grows, keeping them all inline **clutters `kustomization.yaml`** — moving each one to its own file keeps the main file clean and each patch easy to find.
+
 ---
