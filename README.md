@@ -71,6 +71,7 @@ Condensed concepts from a Udemy CKAD course, for quick review before the exam.
 66. [Installing Kustomize](#66-installing-kustomize)
 67. [The kustomization.yaml File](#67-the-kustomizationyaml-file)
 68. [Kustomize with Multiple Directories](#68-kustomize-with-multiple-directories)
+69. [Kustomize Common Transformations](#69-kustomize-common-transformations)
 
 ---
 
@@ -7421,5 +7422,61 @@ kubectl apply -k k8s
 ```
 
 > 📌 Both structures (one flat root `kustomization.yaml` listing every file, vs. nested per-directory `kustomization.yaml` files) are **valid** — the nested approach is simply the **more maintainable** one as the number of subdirectories/files grows, since each directory's config stays self-contained and the root file never needs to change when files are added *within* an existing subdirectory.
+
+---
+
+## 69. Kustomize Common Transformations
+
+Builds on [Section 67](#67-the-kustomizationyaml-file). `commonLabels` was already introduced there as an example — this section covers the full family it belongs to.
+
+### The Problem
+Applying the same change **across every Kubernetes resource** — e.g. a shared label, a `-dev` suffix on every name, a shared namespace — by **manually editing every YAML file** doesn't scale. In production, with far more than two files, hand-editing each one is **slow and error-prone**.
+
+### Transformers, and the "Common Transformations" Subgroup
+Kustomize has several built-in **transformers** (and supports custom ones). **Common Transformations** are a specific subgroup: each applies **one consistent change across every resource** listed in that `kustomization.yaml`.
+
+| Transformation | Field | Effect |
+|---|---|---|
+| **Common Label** | `commonLabels` | Adds the given label(s) to **every** resource |
+| **Namespace** | `namespace` | Places **every** resource into the given namespace |
+| **Name Prefix** | `namePrefix` | Prepends text to **every** resource's name |
+| **Name Suffix** | `nameSuffix` | Appends text to **every** resource's name |
+| **Common Annotations** | `commonAnnotations` | Adds the given annotation(s) to **every** resource |
+
+> 📌 "Every resource" here means every resource **imported by that specific `kustomization.yaml`** — in a multi-directory setup ([Section 68](#68-kustomize-with-multiple-directories)), a transformation set in a **subdirectory's** `kustomization.yaml` only applies to that subdirectory's resources, not the whole tree, unless set at the **root**.
+
+### Example: All Four, in One kustomization.yaml
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+
+commonLabels:
+  org: KodeKloud
+
+namespace: dev
+
+namePrefix: dev-
+
+nameSuffix: "-v1"
+
+commonAnnotations:
+  owner: platform-team
+```
+
+Applied to a plain `Deployment` named `nginx-deployment`, after `kustomize build`:
+- Gets the label `org: KodeKloud` added to its metadata (and to its pod template's labels, so selectors still match).
+- Gets placed into the `dev` namespace.
+- Its name becomes `dev-nginx-deployment-v1` (prefix **and** suffix both applied).
+- Gets the annotation `owner: platform-team` added.
+
+> 📌 `namePrefix`/`nameSuffix` change the **object's name**, but Kustomize automatically updates any **internal references** to that name too (e.g. a Service's `selector` still matches the renamed Deployment's pods) — you don't have to fix cross-references by hand.
+
+### Why This Matters
+Instead of manually editing **N** files to add the same label, namespace, prefix/suffix, or annotation to each one, you declare it **once** in `kustomization.yaml`, and Kustomize applies it **consistently** to every managed resource when you run `kustomize build` / `kubectl apply -k` ([Section 67](#67-the-kustomizationyaml-file)).
 
 ---
