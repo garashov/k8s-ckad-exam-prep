@@ -72,6 +72,7 @@ Condensed concepts from a Udemy CKAD course, for quick review before the exam.
 67. [The kustomization.yaml File](#67-the-kustomizationyaml-file)
 68. [Kustomize with Multiple Directories](#68-kustomize-with-multiple-directories)
 69. [Kustomize Common Transformations](#69-kustomize-common-transformations)
+70. [Kustomize Image Transformer](#70-kustomize-image-transformer)
 
 ---
 
@@ -7478,5 +7479,77 @@ Applied to a plain `Deployment` named `nginx-deployment`, after `kustomize build
 
 ### Why This Matters
 Instead of manually editing **N** files to add the same label, namespace, prefix/suffix, or annotation to each one, you declare it **once** in `kustomization.yaml`, and Kustomize applies it **consistently** to every managed resource when you run `kustomize build` / `kubectl apply -k` ([Section 67](#67-the-kustomizationyaml-file)).
+
+---
+
+## 70. Kustomize Image Transformer
+
+Builds on [Section 69](#69-kustomize-common-transformations). The **image transformer** changes which image a container uses, **without editing the deployment YAML itself**.
+
+### Changing the Image Name
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+
+images:
+  - name: nginx
+    newName: haproxy
+```
+
+| Field | Purpose |
+|---|---|
+| `images` | A **list** — each item describes one image substitution |
+| `name` | The **image name to search for**, across all managed resources (e.g. `nginx`) |
+| `newName` | The image name to **replace it with** (e.g. `haproxy`) |
+
+Original `deployment.yaml`:
+```yaml
+spec:
+  containers:
+    - name: web
+      image: nginx
+```
+After `kustomize build`:
+```yaml
+spec:
+  containers:
+    - name: web
+      image: haproxy
+```
+
+> ⚠️ **Common point of confusion**: `name` under `images` in `kustomization.yaml` refers to the **image name** (`nginx`), **not** the container's own `name` field (`web`) in the deployment. These are two **completely unrelated** fields that just happen to both be called `name` — the image transformer only ever looks at `image:` values, never at `containers[].name`.
+
+### Changing Only the Tag
+
+Use `newTag` instead of (or alongside) `newName`:
+
+```yaml
+images:
+  - name: nginx
+    newTag: "2.4"
+```
+Original: `image: nginx` → After build: `image: nginx:2.4`
+
+### Changing Both Image and Tag Together
+
+```yaml
+images:
+  - name: nginx
+    newName: haproxy
+    newTag: "2.4"
+```
+Original: `image: nginx` → After build: `image: haproxy:2.4`
+
+### Summary
+
+| Fields set | Result |
+|---|---|
+| `newName` only | Replaces the **image name**, keeps the original tag (if any) |
+| `newTag` only | Keeps the **image name**, replaces/sets the tag |
+| `newName` **+** `newTag` | Replaces **both** — full control over the final `image:` value |
 
 ---
