@@ -73,6 +73,7 @@ Condensed concepts from a Udemy CKAD course, for quick review before the exam.
 68. [Kustomize with Multiple Directories](#68-kustomize-with-multiple-directories)
 69. [Kustomize Common Transformations](#69-kustomize-common-transformations)
 70. [Kustomize Image Transformer](#70-kustomize-image-transformer)
+71. [Kustomize Patches](#71-kustomize-patches)
 
 ---
 
@@ -7551,5 +7552,119 @@ Original: `image: nginx` → After build: `image: haproxy:2.4`
 | `newName` only | Replaces the **image name**, keeps the original tag (if any) |
 | `newTag` only | Keeps the **image name**, replaces/sets the tag |
 | `newName` **+** `newTag` | Replaces **both** — full control over the final `image:` value |
+
+---
+
+## 71. Kustomize Patches
+
+Builds on [Sections 69](#69-kustomize-common-transformations)/[70](#70-kustomize-image-transformer).
+
+### Patches vs Common Transformers
+
+| | Common Transformers ([Section 69](#69-kustomize-common-transformations)) | Patches |
+|---|---|---|
+| Scope | Apply to **every** managed resource, the same way | **Surgical** — target **one specific object** (or a specific few), change just that |
+| Use case | A label, namespace, prefix/suffix, annotation — for **all** resources | Update **this one Deployment's** replica count, rename **this one object**, etc. |
+
+### Anatomy of a Patch: Three Parts
+
+| Part | Answers |
+|---|---|
+| **Operation** | *What* do we want to do? |
+| **Target** | *Which* object(s) do we want to change? |
+| **Value** | *What* should it become? (not needed for `remove`) |
+
+### Operation Types
+
+| Operation | Meaning |
+|---|---|
+| `add` | Add something that isn't there — e.g. add a new container to a list |
+| `remove` | Remove something — e.g. delete a container or a label |
+| `replace` | Swap an existing value for a new one — e.g. change `replicas: 5` to `replicas: 10` |
+
+> 📌 A few other, less commonly used operation types exist beyond these three, per the JSON Patch spec.
+
+### Target: Matching the Right Object(s)
+
+Match on any combination of:
+- `kind` (e.g. `Deployment`)
+- API `version`
+- `name` (the object's name)
+- `namespace`
+- a **label selector** or **annotation selector**
+
+> 📌 You can combine **several of these at once** to pin down exactly the object(s) you mean — not limited to matching on just one property.
+
+### Method 1: JSON 6902 Patch
+
+Named after the format it follows (RFC 6902 — a link to the actual RFC is worth looking up for the full spec). Structure: `target` + `patch` (operation + path + value).
+
+**Example — rename a Deployment:**
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: web-deployment
+```
+
+| Part | Meaning |
+|---|---|
+| `target.kind` / `target.name` | Match the Deployment named `api-deployment` |
+| `patch: \|-` | The **vertical bar + dash** marks this as an **inline patch** (the patch content is written directly here, rather than in a separate file) |
+| `op: replace` | We're swapping an existing value |
+| `path: /metadata/name` | The **YAML-tree path** to the field being changed — follow the nesting with `/`, same way you'd navigate the object by hand (`metadata` → `name`) |
+| `value: web-deployment` | The new value |
+
+**Example — change replica count:**
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 5
+```
+- `path: /spec/replicas` follows the nesting `spec` → `replicas`. Any field, at any depth, is reached by chaining `/` segments the same way.
+- Original `replicas: 1` → after `kustomize build`, `replicas: 5`.
+
+### Method 2: Strategic Merge Patch
+
+A patch written as **ordinary Kubernetes YAML**, containing only the fields you want to change — Kustomize **merges** it with the original, field by field.
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: api-deployment
+      spec:
+        replicas: 5
+```
+- Looks like the **start of a normal Deployment manifest** — because it is one. Take the original file and delete everything you *don't* want to change, keeping only the identifying fields and the one(s) you want to update.
+- **No separate `target:` block here** — unlike the JSON 6902 example above. Identifying **which object** to patch is done entirely through `metadata.name` (and `kind`/`apiVersion`) **inside the patch body itself**, the same way those fields identify an object in any ordinary manifest.
+- Kustomize **merges** this with the existing config, detects what differs (`replicas: 1` → `replicas: 5`), and updates just that field — everything else on the Deployment stays untouched.
+
+### JSON 6902 vs Strategic Merge — Which to Use?
+
+| | JSON 6902 Patch | Strategic Merge Patch |
+|---|---|---|
+| Syntax | `op` / `path` / `value` — a distinct patch language | Plain Kubernetes YAML — looks like a normal (partial) manifest |
+| Readability | More explicit about *what kind* of change (add/remove/replace) | Often more **readable**, since it's just familiar YAML |
+| Functionality | Both are **fully valid** — **no functional difference** for the kinds of changes covered here | Same |
+
+> 📌 **Purely a matter of preference** — both work, and you can even **mix and match** between the two across different patches in the same `kustomization.yaml`.
 
 ---
