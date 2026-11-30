@@ -74,6 +74,7 @@ Condensed concepts from a Udemy CKAD course, for quick review before the exam.
 69. [Kustomize Common Transformations](#69-kustomize-common-transformations)
 70. [Kustomize Image Transformer](#70-kustomize-image-transformer)
 71. [Kustomize Patches](#71-kustomize-patches)
+72. [Kustomize Overlays — Full Implementation](#72-kustomize-overlays--full-implementation)
 
 ---
 
@@ -7902,8 +7903,8 @@ spec:
   template:
     spec:
       containers:
-        - name: database
-          $patch: delete
+        - $patch: delete
+          name: database
 ```
 > ⚠️ **Strategic merge has no implicit way to express "delete this list item."** Simply omitting an item from the patch file means "don't change it" — not "remove it." To actually delete a list item, you must **explicitly** include it with `$patch: delete` underneath its identifying field(s) (here, `name: database`).
 
@@ -7916,5 +7917,182 @@ spec:
 | **Strategic merge identifies the target by** | The key's **name** matching | The item's **`name`** field matching (not position) |
 | **Strategic merge "add"** | List just the new key | List just the new item — merged in alongside existing ones |
 | **Strategic merge "delete"** | Set the value to **`null`** | Use **`$patch: delete`** under the item's identifying field |
+
+---
+
+## 72. Kustomize Overlays — Full Implementation
+
+This is Kustomize's **original, central use case** ([Section 65](#65-kustomize--why-it-exists)): customizing a shared base config **per environment** (dev/staging/production), without duplicating it. Everything needed to do this was already covered in [Sections 67](#67-the-kustomizationyaml-file)–[71](#71-kustomize-patches) ([resources](#67-the-kustomizationyaml-file), [common transformations](#69-kustomize-common-transformations), [patches](#71-kustomize-patches)) — overlays just **combine** those pieces.
+
+### Folder Structure
+
+A concrete worked example — `base/` holds three shared resources, and each environment overlay only adds a `config-map.yaml` (no deployment-replica patch shown here, just to illustrate the file layout and imports clearly):
+
+```
+k8s/
+├── base/
+│   ├── kustomization.yaml
+│   ├── nginx-depl.yaml
+│   ├── service.yaml
+│   └── redis-depl.yaml
+└── overlays/
+    ├── dev/
+    │   ├── kustomization.yaml
+    │   └── config-map.yaml
+    ├── stg/
+    │   ├── kustomization.yaml
+    │   └── config-map.yaml
+    └── prod/
+        ├── kustomization.yaml
+        └── config-map.yaml
+```
+
+- **`base/`** — shared/default config, same for every environment.
+- **`overlays/<environment>/`** — one folder per environment, each with its **own** `kustomization.yaml`.
+
+### Base `kustomization.yaml` — Nothing New
+
+```yaml
+# k8s/base/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - nginx-depl.yaml
+  - service.yaml
+  - redis-depl.yaml
+```
+Just a normal `resources` list, as in [Section 67](#67-the-kustomizationyaml-file) — importing all three base manifests.
+
+**`base/nginx-depl.yaml`:**
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-deployment
+spec:
+  replicas: 1
+```
+
+> 📌 The rest of this section continues with the **simpler single-file example** (`base/` with just one `nginx-deployment.yaml`, overlays named `dev`/`staging`/`production`) to keep the patch walkthrough focused on one change at a time. The folder tree above shows the **fuller, more realistic picture** — multiple base resources (`nginx-depl.yaml`, `service.yaml`, `redis-depl.yaml`) plus an overlay adding its **own** `config-map.yaml` ([Section 67](#67-the-kustomizationyaml-file)'s `resources` list again, just scoped to one environment) — same underlying mechanism, just more files involved.
+
+### Overlay `kustomization.yaml` — the New Part: `bases`
+
+```yaml
+# k8s/overlays/dev/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+bases:
+  - ../../base
+
+patches:
+  - target:
+      kind: Deployment
+      name: nginx-deployment
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+```
+
+| Field | Purpose |
+|---|---|
+| `bases` | A **list of relative paths** to base director(ies) to import — tells this overlay **where to find** the shared config |
+| `patches` | Per-environment changes, using exactly the patch syntax from [Section 71](#71-kustomize-patches) |
+
+**Reading the relative path `../../base`:**
+- `../` = go up **one directory**.
+- From `overlays/dev/kustomization.yaml`: first `../` → up to `overlays/`; second `../` → up to `k8s/`; then into `base/`.
+- Kustomize then looks **inside that base directory** for **its own** `kustomization.yaml`, and imports everything it lists — same mechanism as the nested multi-directory structure in [Section 68](#68-kustomize-with-multiple-directories).
+
+**Per environment, only the patch value differs:**
+
+| Environment | Patch value for `replicas` |
+|---|---|
+| `dev` | `2` |
+| `staging` | *(whatever staging needs — a separate patch value)* |
+| `production` | `3` |
+
+```mermaid
+flowchart LR
+    B["base/<br/>nginx-deployment.yaml<br/>(replicas: 1)"]
+    B --> D["overlays/dev<br/>bases: [../../base]<br/>patch → replicas: 2"]
+    B --> S["overlays/staging<br/>bases: [../../base]<br/>patch → replicas: ..."]
+    B --> P["overlays/production<br/>bases: [../../base]<br/>patch → replicas: 3"]
+```
+
+> 📌 **This is the entire concept of overlays** — nothing new to learn beyond `bases` (a relative path) plus the patches already covered. It's just **composition**: import the shared base, then apply environment-specific patches on top.
+
+### Overlays Can Also Add Brand-New Resources
+
+An overlay isn't limited to **patching** the base — it can also introduce resources that exist **only** in that one environment:
+
+```yaml
+# k8s/overlays/production/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+bases:
+  - ../../base
+
+patches:
+  - target:
+      kind: Deployment
+      name: nginx-deployment
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+
+resources:
+  - grafana-deployment.yaml
+```
+- `resources` here works exactly as in a normal `kustomization.yaml` ([Section 67](#67-the-kustomizationyaml-file)) — it just imports files **local to this overlay folder**.
+- `grafana-deployment.yaml` doesn't exist anywhere in `base/` — it's added **only** for `production`, alongside the patched/imported base resources.
+- `bases`, `patches`, and `resources` can all appear **together** in the same overlay `kustomization.yaml`.
+
+### Directory Structure Is Flexible — Not a Fixed Template
+
+There's no single "correct" folder layout Kustomize forces on you:
+- `base/` can be broken into **its own subdirectories** (e.g. by feature/component), same as the multi-directory pattern from [Section 68](#68-kustomize-with-multiple-directories).
+- `overlays/` can similarly be organized however makes sense (by feature, by team, etc.).
+- The **base** and **overlay** substructures **don't need to mirror each other** — they can follow completely independent organizing patterns.
+- The only real requirement: make sure every resource ends up correctly referenced in the right `kustomization.yaml` file(s) (via `resources`, `bases`, and/or nested directory references).
+
+**Worked example — both `base/` and each overlay broken out by feature** (`db` and `api`):
+```
+k8s/
+├── base/
+│   ├── kustomization.yaml       # resources: [db, api]
+│   ├── db/
+│   │   ├── db-depl.yaml
+│   │   ├── db-service.yaml
+│   │   └── kustomization.yaml   # resources: [db-depl.yaml, db-service.yaml]
+│   └── api/
+│       ├── api-depl.yaml
+│       ├── api-service.yaml
+│       └── kustomization.yaml   # resources: [api-depl.yaml, api-service.yaml]
+└── overlays/
+    ├── dev/
+    │   ├── kustomization.yaml   # bases: [../../base], resources: [db, api]
+    │   ├── db/
+    │   │   ├── db-patch.yaml
+    │   │   └── kustomization.yaml
+    │   └── api/
+    │       ├── api-patch.yaml
+    │       └── kustomization.yaml
+    └── prod/
+        ├── kustomization.yaml   # bases: [../../base], resources: [db, api]
+        ├── db/
+        │   ├── db-patch.yaml
+        │   └── kustomization.yaml
+        └── api/
+            ├── api-patch.yaml
+            └── kustomization.yaml
+```
+- This combines **two patterns already covered**: `base/` nested by feature ([Section 68](#68-kustomize-with-multiple-directories) — a `kustomization.yaml` per subdirectory, referenced by directory name from the parent), **and** each overlay (`dev/`, `prod/`) similarly broken into its own `db/`/`api/` feature folders, each with its own patch file and `kustomization.yaml`.
+- The **overlay's root `kustomization.yaml`** (e.g. `overlays/dev/kustomization.yaml`) combines `bases: [../../base]` (import the shared base) with `resources: [db, api]` (pull in this environment's own `db/` and `api/` feature folders, each contributing its patches).
+- Nothing conceptually new here — it's **composition**: directory-based resource importing ([Section 68](#68-kustomize-with-multiple-directories)) applied **inside** both `base/` and each overlay, at the same time.
 
 ---
