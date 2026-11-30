@@ -7713,4 +7713,208 @@ spec:
 
 **Why use a separate file**: with only a handful of patches, inline is fine. As the number of patches grows, keeping them all inline **clutters `kustomization.yaml`** — moving each one to its own file keeps the main file clean and each patch easy to find.
 
+### Patching Keys Inside a Dictionary (e.g. Labels)
+
+Both patch methods work the same way for **replace**, **add**, and **remove** when the target is a **key inside a nested dictionary**, such as a label under `spec.template.metadata.labels`. Starting deployment has one label, `component: api`.
+
+**Replace a key's value** (`component: api` → `component: web`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: replace
+        path: /spec/template/metadata/labels/component
+        value: web
+```
+- `path` walks the full nesting down to the **dictionary itself** (`/spec/template/metadata/labels`), then adds **one more segment** — the specific **key** inside that dictionary (`component`) — to target just that entry.
+
+*Strategic merge* (as a separate file, `label-patch.yaml`):
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-deployment
+spec:
+  template:
+    metadata:
+      labels:
+        component: web
+```
+- Same pattern as before: copy the original manifest, delete everything that isn't changing, keep `metadata.name` plus the one field (`component`) you're updating.
+
+**Add a new key** (keep `component: api`, add `org: kodekloud`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: add
+        path: /spec/template/metadata/labels/org
+        value: kodekloud
+```
+- Same `path` pattern as replace, just with `op: add` instead — the new key name (`org`) is the **last path segment**, and `value` supplies what it should hold.
+- Result: **both** labels now exist — `component: api` (untouched) and `org: kodekloud` (newly added).
+
+*Strategic merge* (`label-patch.yaml`):
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-deployment
+spec:
+  template:
+    metadata:
+      labels:
+        org: kodekloud
+```
+- Only the **new** key needs to be listed — Kustomize merges this in **alongside** the existing `component: api`, rather than replacing the whole `labels` dictionary. Nothing you omit gets deleted.
+
+**Remove a key** (delete `org: kodekloud`, keep `component: api`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: remove
+        path: /spec/template/metadata/labels/org
+```
+- `op: remove` needs **no `value`** at all — only `path`, pointing at exactly the key to delete (`org`).
+
+*Strategic merge* (`label-patch.yaml`):
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-deployment
+spec:
+  template:
+    metadata:
+      labels:
+        org: null
+```
+- ⚠️ **Key difference from JSON 6902**: a strategic merge patch has **no `remove` operation**. To delete a key, set its value to **`null`** instead — this tells Kustomize "remove this key from the merged result" rather than merging in a literal value.
+
+### Summary: Path Segments for Nested Dictionary Keys
+
+| Goal | `path` (JSON 6902) |
+|---|---|
+| Target the whole `labels` dictionary | `/spec/template/metadata/labels` |
+| Target **one key** inside it | `/spec/template/metadata/labels/<key-name>` |
+
+| Operation | JSON 6902 | Strategic Merge |
+|---|---|---|
+| Replace a key's value | `op: replace` + `path` to the key + `value` | Include the key with its **new value** |
+| Add a new key | `op: add` + `path` to the new key + `value` | Include the key with its value — merges in **alongside** existing keys |
+| Remove a key | `op: remove` + `path` to the key (**no `value`**) | Set the key's value to **`null`** |
+
+### Patching Items Inside a List (e.g. Containers)
+
+`spec.template.spec.containers` is a **list** (shown by the `-` before each item), so it can hold more than one container — patching a specific **item** in a list works a bit differently than patching a dictionary key.
+
+**Replace an existing item** (change the nginx container's `name`/`image` to `haproxy`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0
+        value:
+          name: haproxy
+          image: haproxy
+```
+- The `path` ends in a **numeric index**, not a key name — `/containers/0` means "the **first** item in the `containers` list."
+- **Lists are zero-indexed**: the 1st item is index `0`, the 2nd is `1`, the 3rd is `2`, and so on — same convention as arrays in most programming languages.
+- `value` here is a **whole object** (`name` + `image`), replacing the **entire list item** at that index, not just one field inside it.
+
+*Strategic merge* (`label-patch.yaml`):
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          image: haproxy
+```
+- No index needed — strategic merge matches list items **by name** (`name: nginx` identifies which container to merge into), then applies just the field(s) listed (here, only `image` actually changes).
+
+**Add a new item to the list** (add a second container, `haproxy`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/-
+        value:
+          name: haproxy
+          image: haproxy
+```
+- The path ends in a **dash (`-`)** instead of a number — this means **"append to the end of the list"**, regardless of how many items it currently has.
+- To insert at a **specific position** instead of the end, use a numeric index there: `/containers/0` inserts it as the **new first** item, `/containers/1` as the second, etc. (existing items shift back to make room).
+- Result: **two** containers now exist — the original `nginx` plus the new `haproxy`.
+
+*Strategic merge* (`label-patch.yaml`):
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: haproxy
+          image: haproxy
+```
+- Just list the **new** container. Kustomize sees it's a **different `name`** than any existing container, so it's **merged in alongside** the original rather than replacing it — same "merge, don't overwrite" behavior seen with dictionary keys above.
+
+**Remove an item from the list** (two containers, `web` and `database` — delete `database`):
+
+*JSON 6902:*
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: api-deployment
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/containers/1
+```
+- `web` is index `0`, `database` is index `1` — `path: /containers/1` targets the **second** item (`database`) for removal.
+- `op: remove` needs **no `value`**, same as removing a dictionary key.
+
+*Strategic merge* — needs a special **`$patch: delete`** directive:
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: database
+          $patch: delete
+```
+> ⚠️ **Strategic merge has no implicit way to express "delete this list item."** Simply omitting an item from the patch file means "don't change it" — not "remove it." To actually delete a list item, you must **explicitly** include it with `$patch: delete` underneath its identifying field(s) (here, `name: database`).
+
+### Summary: Patching Lists vs Dictionaries
+
+| | Dictionary key (e.g. a label) | List item (e.g. a container) |
+|---|---|---|
+| **JSON 6902 path ending** | The key's **name** (`/labels/component`) | A numeric **index** (`/containers/0`), or `-` to append |
+| **JSON 6902 remove** | `op: remove`, no `value` | `op: remove`, no `value` |
+| **Strategic merge identifies the target by** | The key's **name** matching | The item's **`name`** field matching (not position) |
+| **Strategic merge "add"** | List just the new key | List just the new item — merged in alongside existing ones |
+| **Strategic merge "delete"** | Set the value to **`null`** | Use **`$patch: delete`** under the item's identifying field |
+
 ---
