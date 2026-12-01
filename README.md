@@ -4615,6 +4615,55 @@ parameters:
 
 > ⚠️ The lecture says the API version is `storage.io/v1`. The correct value is `storage.k8s.io/v1`.
 
+### `volumeBindingMode` — When the PV Actually Gets Bound/Provisioned
+
+An optional field on the StorageClass controlling **when** binding (and, for dynamic provisioning, the actual volume creation) happens:
+
+| Value | Behavior |
+|---|---|
+| `Immediate` (default if unset) | The PV is bound/provisioned **as soon as the PVC is created** — before any pod requesting it is even scheduled |
+| `WaitForFirstConsumer` | Binding/provisioning is **delayed until a pod** using the PVC is actually **scheduled** |
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: google-storage
+provisioner: kubernetes.io/gce-pd
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: pd-standard
+  replication-type: none
+```
+
+- **Why `WaitForFirstConsumer` matters**: with `Immediate`, a volume could get provisioned/bound in a location (e.g. an availability zone, or — for local volumes — a specific node) that the pod **can't actually use** once it's scheduled elsewhere. Delaying until the pod is scheduled lets the scheduler's node choice **inform** where the volume ends up, avoiding that mismatch.
+- This is exactly why **local-volume** StorageClasses (`no-provisioner`, see above) almost always use `WaitForFirstConsumer` — the PV is tied to one specific node, so binding has to wait until it's known **which** node the pod will actually land on.
+- For cloud-backed, zone-flexible storage, `Immediate` is often fine; it only becomes a real problem when the volume's location is constrained in a way the scheduler needs to account for.
+
+### `no-provisioner` + `WaitForFirstConsumer` Together — Why This Pairing Exists
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: delayed-volume-sc
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+```
+
+- `kubernetes.io/no-provisioner` is a **placeholder value, not a real plugin** — it tells Kubernetes *"no controller will dynamically create PVs for this class; an admin is handling that manually."* ([Section 43](#43-storage-classes) above, `local-storage` example.)
+- This can seem pointless at first — if nothing gets dynamically provisioned, why have a StorageClass at all? Because a StorageClass isn't **only** for dynamic provisioning — it also carries **binding behavior** (`volumeBindingMode`), which matters even when every PV is pre-created by hand.
+
+**The problem this combination solves**, specifically for manually pre-created, node-local PVs:
+1. An admin pre-creates PVs, each pinned to a **specific node** (via `nodeAffinity`) — this is raw local disk, so there's no cloud API to provision it dynamically.
+2. **Without** a StorageClass controlling binding mode, the default is `Immediate`.
+3. With `Immediate`, a PVC binds to **any** matching PV **as soon as it's created** — regardless of which node that PV happens to live on.
+4. That's broken for local storage: the PVC could bind to a PV on **Node A**, but the scheduler then places the pod on **Node B** (based on CPU/memory/other constraints) — and the pod can't reach its volume at all.
+
+**The fix**: assign this StorageClass (with `no-provisioner`) to those manually-created PVs, and set `volumeBindingMode: WaitForFirstConsumer`. Binding is then delayed until a pod actually requests the PVC **and gets scheduled** — so Kubernetes can pick a PV that's already on **the same node** the pod landed on.
+
+> 📌 In short: `no-provisioner` = "I'm not creating volumes for you automatically; an admin is." The StorageClass exists purely to **carry the `WaitForFirstConsumer` policy**, which is what actually makes node-local storage work correctly.
+
 ### Using a StorageClass in a PVC
 
 Just add `storageClassName`, pointing at the StorageClass's name — **no PV definition needed at all**:
@@ -4637,6 +4686,19 @@ spec:
 - The difference: the **PV and the disk it's backed by are created automatically** by the StorageClass's provisioner, instead of you creating them by hand ahead of time.
 - The pod then uses this PVC exactly as in [Section 42](#42-persistent-volume-claims) (`volumes[].persistentVolumeClaim.claimName`).
 
+**Some StorageClass names you'll commonly see** (the exact name depends entirely on what's installed on the cluster — these are just common defaults/examples, not fixed Kubernetes constants):
+
+| `storageClassName` | Typically found on |
+|---|---|
+| `standard` | GKE (Google Kubernetes Engine) default |
+| `gp2` / `gp3` | AWS EKS, backed by EBS |
+| `managed-premium` / `default` | Azure AKS |
+| `local-path` | Minikube, k3s, Rancher (Rancher's local-path-provisioner — dynamic, despite the name) |
+| `local-storage` | A manually pre-provisioned local-volumes class ([Section 43](#43-storage-classes) above — **no dynamic provisioning**) |
+| `google-storage` | A custom example name used earlier in these notes, not a real built-in class |
+
+> 📌 Always check what actually exists on your cluster with `kubectl get storageclass` rather than assuming a name — the ones above are common in practice, but every cluster is free to name and configure its own.
+
 ### "Classes" of Storage
 The name "storage **class**" reflects that you can define multiple classes representing different service tiers, e.g.:
 
@@ -4656,6 +4718,20 @@ A PVC then simply requests the class of storage it needs via `storageClassName`,
 | `kubectl get storageclass` (or `sc`) | List StorageClasses |
 
 > 💡 A cluster can mark one StorageClass as the **default** (via the `storageclass.kubernetes.io/is-default-class: "true"` annotation). A PVC with no `storageClassName` uses that default automatically, if one exists.
+
+### Spotting a StorageClass with NO Dynamic Provisioning
+
+```bash
+kubectl get sc
+# NAME                        PROVISIONER                     RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+# local-path (default)        rancher.io/local-path           Delete          WaitForFirstConsumer   false                  17m
+# local-storage               kubernetes.io/no-provisioner    Delete          WaitForFirstConsumer   false                  56s
+# portworx-io-priority-high   kubernetes.io/portworx-volume   Delete          Immediate              false                  56s
+```
+
+- Check the **`PROVISIONER`** column. `kubernetes.io/no-provisioner` means exactly that: **no dynamic provisioner** is wired up for this StorageClass — nothing automatically creates a PV when a PVC requests it (contrast with `rancher.io/local-path` or `kubernetes.io/portworx-volume` above, which are **real** provisioners capable of dynamic provisioning).
+- `no-provisioner` is the standard marker for **local volumes**: an administrator must **manually pre-create** PVs pointing at specific disks/paths on specific nodes. A PVC using this class just **binds to one of those pre-created PVs** — nothing gets provisioned on demand.
+- This is also why such a StorageClass typically uses **`WaitForFirstConsumer`** as its `VOLUMEBINDINGMODE`: since the PV is tied to a specific **node**, binding is deliberately delayed until a pod is actually scheduled, to make sure the PVC binds to a PV that's genuinely local to that pod's node.
 
 ---
 
