@@ -75,6 +75,7 @@ Condensed concepts from a Udemy CKAD course, for quick review before the exam.
 70. [Kustomize Image Transformer](#70-kustomize-image-transformer)
 71. [Kustomize Patches](#71-kustomize-patches)
 72. [Kustomize Overlays — Full Implementation](#72-kustomize-overlays--full-implementation)
+73. [Kustomize Components](#73-kustomize-components)
 
 ---
 
@@ -8094,5 +8095,147 @@ k8s/
 - This combines **two patterns already covered**: `base/` nested by feature ([Section 68](#68-kustomize-with-multiple-directories) — a `kustomization.yaml` per subdirectory, referenced by directory name from the parent), **and** each overlay (`dev/`, `prod/`) similarly broken into its own `db/`/`api/` feature folders, each with its own patch file and `kustomization.yaml`.
 - The **overlay's root `kustomization.yaml`** (e.g. `overlays/dev/kustomization.yaml`) combines `bases: [../../base]` (import the shared base) with `resources: [db, api]` (pull in this environment's own `db/` and `api/` feature folders, each contributing its patches).
 - Nothing conceptually new here — it's **composition**: directory-based resource importing ([Section 68](#68-kustomize-with-multiple-directories)) applied **inside** both `base/` and each overlay, at the same time.
+
+---
+
+## 73. Kustomize Components
+
+Builds on [Section 72](#72-kustomize-overlays--full-implementation).
+
+### The Problem: Optional Features Needed Only in Some Overlays
+
+A config that should apply to **every** overlay goes in `base/` ([Section 72](#72-kustomize-overlays--full-implementation)). But what about a feature needed only in **some** overlays, not all of them?
+
+Example: an app deployable in **three variations** — `dev`, `premium`, `self-hosted` — each its own overlay. Two optional features:
+
+| Feature | Needed by |
+|---|---|
+| **Caching** (Redis) | `premium`, `self-hosted` — **not** `dev` |
+| **External database** (Postgres) | `dev`, `premium` — **not** `self-hosted` |
+
+- Putting either feature's config in `base/` is wrong — it would apply to **all three** overlays, including the one(s) that shouldn't have it.
+- **Copying the feature's config into just the overlays that need it** works, but reintroduces the exact duplication problem Kustomize exists to avoid ([Section 65](#65-kustomize--why-it-exists)): edit one copy, forget the other, and configs drift apart. Adding more variations later means remembering to copy into each new one too.
+
+### The Solution: Components
+
+A **Component** is a **reusable block of Kubernetes config** (resources, patches, ConfigMaps, Secrets — anything) written **once**, that any overlay can **choose to import**. Define the feature's logic in **one place**; each overlay that needs it just **references** it.
+
+```mermaid
+flowchart TB
+    subgraph Components["components/"]
+        Cache["caching/<br/>(Redis + config)"]
+        DB["database/<br/>(Postgres + config)"]
+    end
+    Cache -.->|imported by| Premium["overlays/premium"]
+    Cache -.->|imported by| Self["overlays/self-hosted"]
+    DB -.->|imported by| Dev["overlays/dev"]
+    DB -.->|imported by| Premium
+    Base["base/"] --> Dev
+    Base --> Premium
+    Base --> Self
+```
+
+- `base/` → shared by **all** overlays, as always.
+- `components/<feature>/` → written **once**, imported only by the overlays that need that specific feature.
+
+### Folder Structure
+
+```
+k8s/
+├── base/
+│   ├── kustomization.yaml
+│   └── api-depl.yaml
+├── components/
+│   ├── caching/
+│   │   ├── kustomization.yaml
+│   │   └── ... (Redis resources, etc.)
+│   └── database/
+│       ├── kustomization.yaml
+│       ├── postgres-depl.yaml
+│       └── deployment-patch.yaml
+└── overlays/
+    ├── dev/
+    │   └── kustomization.yaml       # imports base + database component
+    ├── premium/
+    │   └── kustomization.yaml       # imports base + database + caching components
+    └── self-hosted/
+        └── kustomization.yaml       # imports base + caching component
+```
+
+### A Component's kustomization.yaml
+
+Looks much like a normal `kustomization.yaml`, with **one key difference**: a different `apiVersion`/`kind`.
+
+```yaml
+# k8s/components/database/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - postgres-depl.yaml
+
+secretGenerator:
+  - name: db-secret
+    literals:
+      - password=changeme
+
+patches:
+  - path: deployment-patch.yaml
+    target:
+      kind: Deployment
+      name: api-deployment
+```
+
+| Field | Purpose |
+|---|---|
+| `apiVersion: kustomize.config.k8s.io/v1alpha1` | **Different from a normal `kustomization.yaml`** (`kustomize.config.k8s.io/v1beta1`) — this is what marks the file as a component rather than a regular Kustomization |
+| `kind: Component` | Also different — `Component`, not `Kustomization` |
+| `resources` | The feature's **own** new resources — here, `postgres-depl.yaml` (a Postgres Deployment) |
+| `secretGenerator` | Generates a Secret for this feature — here, the database password |
+| `patches` | Changes to make to **base** resources, so the feature actually gets wired in — here, patching `api-deployment` (from `base/`) to add a `DB_PASSWORD` environment variable |
+
+**`deployment-patch.yaml`** (a strategic merge patch, [Section 71](#71-kustomize-patches)) — adds an env var to the base API deployment so it knows how to reach the new database:
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-deployment
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: password
+```
+
+### Importing a Component into an Overlay
+
+```yaml
+# k8s/overlays/dev/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+bases:
+  - ../../base
+
+components:
+  - ../../components/database
+```
+
+| Field | Purpose |
+|---|---|
+| `bases` | As in [Section 72](#72-kustomize-overlays--full-implementation) — import the shared base config |
+| `components` | A **list of relative paths** to the component(s) this overlay should include |
+
+- The `dev` overlay imports only the **database** component (since `dev` needs the external DB but not caching).
+- `premium` would import **both** `../../components/database` and `../../components/caching`.
+- `self-hosted` would import only `../../components/caching`.
+
+> 📌 **Components vs Overlays — don't confuse them**: an overlay represents **one deployment variation** (dev/premium/self-hosted) and is the thing you actually build/apply. A component represents **one optional feature** that can be mixed into **multiple** overlays. Overlays *consume* components; components don't exist independently on their own.
 
 ---
